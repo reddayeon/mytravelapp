@@ -2,234 +2,204 @@ import streamlit as st
 import pandas as pd
 import requests
 import plotly.express as px
-from datetime import datetime, timedelta
 
 # -----------------------------------------------------------------------------
 # 1. 스트림릿 페이지 기본 설정
 # -----------------------------------------------------------------------------
 st.set_page_config(
-    page_title="🗺️ 나만의 맞춤 여행 계획 도우미",
-    page_icon="📅",
+    page_title="전국 시군구 인구 및 고령화 지도",
+    page_icon="🗺️",
     layout="wide"
 )
 
-# 세션 상태(Session State) 초기화 - 작성 중인 일정 보존용
-if 'itinerary' not in st.session_state:
-    st.session_state.itinerary = []  # 여행 세부 일정 리스트
-if 'selected_sigungu' not in st.session_state:
-    st.session_state.selected_sigungu = {"코드": "42150", "이름": "강원특별자치도 강릉시"}
-
 # -----------------------------------------------------------------------------
-# 2. GeoJSON 시군구 경계 데이터 로딩 (캐싱)
+# 2. 데이터 불러오기 및 전처리 (캐싱을 적용하여 속도 최적화)
 # -----------------------------------------------------------------------------
 @st.cache_data
-def load_geojson():
-    """전국 255개 시군구 경계 GeoJSON 데이터를 불러오는 함수"""
-    url = "https://raw.githubusercontent.com/greatsong/modudata/main/data/boundaries/sigungu_kr.geojson"
-    response = requests.get(url)
+def load_boundary_data():
+    """GeoJSON 시군구 경계 데이터를 불러오는 함수"""
+    geojson_url = "https://raw.githubusercontent.com/greatsong/modudata/main/data/boundaries/sigungu_kr.geojson"
+    response = requests.get(geojson_url)
     return response.json()
 
-geojson_data = load_geojson()
+@st.cache_data
+def load_population_data():
+    """인구 CSV.GZ 데이터를 불러오고 최신 연도 기준으로 시군구별 인구를 집계하는 함수"""
+    csv_url = "https://raw.githubusercontent.com/greatsong/modudata/main/data/population_yearly.csv.gz"
+    
+    # '코드' 열은 반드시 문자열(str)로 지정하여 읽어옵니다. (앞자리 '0' 손실 방지 및 코드 매칭용)
+    df = pd.read_csv(csv_url, compression='gzip', dtype={'코드': str})
+    
+    # 1. 가장 최신 연도 데이터만 필터링
+    latest_year = df['연도'].max()
+    df_latest = df[df['연도'] == latest_year].copy()
+    
+    # 2. '코드' 10자리 중 앞 5자리를 잘라 시군구 코드로 생성
+    df_latest['시군구코드'] = df_latest['코드'].str[:5]
+    
+    # 3. 나이별 열 분류하기
+    # '계_X세' 형태의 열만 추출
+    total_pop_cols = [c for c in df_latest.columns if c.startswith('계_')]
+    
+    # 65세 이상 열 정의 ('계_65세' ~ '계_99세', '계_100세 이상')
+    elderly_cols = []
+    for c in total_pop_cols:
+        age_str = c.replace('계_', '').replace('세 이상', '').replace('세', '')
+        if age_str.isdigit():
+            if int(age_str) >= 65:
+                elderly_cols.append(c)
+        elif c == '계_100세 이상':
+            elderly_cols.append(c)
+            
+    # 중학생(13~15세), 고등학생(16~18세) 열 정의
+    middle_cols = [f'계_{age}세' for age in range(13, 16) if f'계_{age}세' in df_latest.columns]
+    high_cols = [f'계_{age}세' for age in range(16, 19) if f'계_{age}세' in df_latest.columns]
+    
+    # 4. 시군구 단위로 인구 합산 (그룹화)
+    # 시도, 시군구 명칭도 함께 가져오기 위해 첫 번째 값(first) 사용
+    agg_dict = {col: 'sum' for col in total_pop_cols}
+    agg_dict['시도'] = 'first'
+    agg_dict['시군구'] = 'first'
+    
+    df_sigungu = df_latest.groupby('시군구코드', as_index=False).agg(agg_dict)
+    
+    # 5. 주요 인구 수 및 비율 계산
+    df_sigungu['총인구'] = df_sigungu[total_pop_cols].sum(axis=1)
+    df_sigungu['65세이상인구'] = df_sigungu[elderly_cols].sum(axis=1)
+    df_sigungu['고령화율'] = (df_sigungu['65세이상인구'] / df_sigungu['총인구']) * 100
+    
+    df_sigungu['중고등인구'] = df_sigungu[middle_cols + high_cols].sum(axis=1)
+    df_sigungu['중고등비율'] = (df_sigungu['중고등인구'] / df_sigungu['총인구']) * 100
+    
+    # 6. 고령화율 5단계 구간 나누기 (범주화)
+    # 지정된 경계값: 19%, 23%, 28%, 38%
+    bins = [-1, 19, 23, 28, 38, 100]
+    labels = ['19% 미만', '19% 이상 ~ 23% 미만', '23% 이상 ~ 28% 미만', '28% 이상 ~ 38% 미만', '38% 이상']
+    
+    df_sigungu['고령화율구간'] = pd.cut(
+        df_sigungu['고령화율'], 
+        bins=bins, 
+        labels=labels, 
+        right=False
+    )
+    
+    return df_sigungu, latest_year
 
-# GeoJSON의 모든 시군구 목록을 파이썬 데이터프레임으로 전환
-sigungu_list = []
-for f in geojson_data['features']:
-    props = f['properties']
-    sigungu_list.append({
-        '코드': props['코드'],
-        '시도': props['시도'],
-        '시군구': props['시군구'],
-        '풀네임': f"{props['시도']} {props['시군구']}"
-    })
-df_sigungu = pd.DataFrame(sigungu_list)
+# 데이터 로딩 진행
+geojson_data = load_boundary_data()
+df_sigungu, latest_year = load_population_data()
 
 # -----------------------------------------------------------------------------
-# 3. 사이드바 - 여행 기본 정보 및 스타일 세팅
+# 3. 화면 대시보드 헤더
 # -----------------------------------------------------------------------------
-st.sidebar.title("📝 여행 기본 계획 세우기")
-
-# 여행 제목 입력
-trip_title = st.sidebar.text_input("1. 여행 제목", value="신나는 힐링 여행")
-
-# 여행 기간 선택
-today = datetime.now().date()
-date_range = st.sidebar.date_input(
-    "2. 여행 일정 (시작일 ~ 종료일)",
-    value=(today, today + timedelta(days=1)),
-    min_value=today
-)
-
-# 날짜 계산
-if isinstance(date_range, tuple) and len(date_range) == 2:
-    start_date, end_date = date_range
-    total_days = (end_date - start_date).days + 1
-else:
-    start_date = today
-    end_date = today
-    total_days = 1
-
-# 기타 동행 및 예산 설정
-st.sidebar.markdown("---")
-companion = st.sidebar.selectbox("3. 동행자", ["👨‍👩‍👧‍👦 가족", "👩‍❤️‍👨 연인", "🧑‍🤝‍🧑 친구", "👤 나 홀로"])
-mbti = st.sidebar.selectbox("4. 나의 MBTI", ["INFP", "INFJ", "INTP", "INTJ", "ISFP", "ISFJ", "ISTP", "ISTJ",
-                                            "ENFP", "ENFJ", "ENTP", "ENTJ", "ESFP", "ESFJ", "ESTP", "ESTJ"])
-budget = st.sidebar.number_input("5. 목표 총 예산 (원)", min_value=0, value=500000, step=50000)
-
-# -----------------------------------------------------------------------------
-# 4. 메인 화면 - 목적지 선택 (지도 인터랙션)
-# -----------------------------------------------------------------------------
-st.title(f"✈️ {trip_title}")
-st.caption(f"🗓️ 일정: {start_date} ~ {end_date} ({total_days}일간) | 👥 동행: {companion} | 🧠 MBTI: {mbti}")
-
-st.subheader("1️⃣ 목적지 지역 선택하기")
-st.markdown("지도에서 원하는 **시군구를 클릭**하거나 드롭다운 목록에서 목적지를 선택하세요.")
-
-# 드롭다운으로 목적지 직접 선택도 가능하게 설정
-selected_full_name = st.selectbox(
-    "목적지 시군구 검색/선택",
-    options=df_sigungu['풀네임'].tolist(),
-    index=df_sigungu[df_sigungu['코드'] == st.session_state.selected_sigungu['코드']].index[0]
-)
-
-# 선택된 시군구 정보 업데이트
-matched_row = df_sigungu[df_sigungu['풀네임'] == selected_full_name].iloc[0]
-st.session_state.selected_sigungu = {"코드": matched_row['코드'], "이름": matched_row['풀네임']}
-
-# 지도에 선택한 지역 강조 표시
-df_sigungu['선택여부'] = '기타 지역'
-df_sigungu.loc[df_sigungu['코드'] == st.session_state.selected_sigungu['코드'], '선택여부'] = '📍 선택한 목적지'
-
-# 지도 시각화
-color_map = {'📍 선택한 목적지': '#FF3B30', '기타 지역': '#E5E5EA'}
-
-fig = px.choropleth_mapbox(
-    df_sigungu,
-    geojson=geojson_data,
-    locations='코드',
-    featureidkey='properties.코드',
-    color='선택여부',
-    color_discrete_map=color_map,
-    center={"lat": 35.8, "lon": 127.8},
-    zoom=6.0,
-    mapbox_style="white-bg",
-    hover_name='시군구',
-    hover_data={'시도': True, '코드': False, '선택여부': False}
-)
-
-fig.update_layout(
-    margin={"r": 0, "t": 0, "l": 0, "b": 0},
-    clickmode='event+select',
-    legend=dict(yanchor="top", y=0.98, xanchor="left", x=0.01)
-)
-fig.update_traces(marker_line_width=0.6, marker_line_color="#888888")
-
-# 스트림릿 지도를 출력하고 클릭 이벤트 감지
-map_event = st.plotly_chart(fig, use_container_width=True, on_select="rerun")
-
-# 지도를 클릭했을 때 선택된 시군구 자동 업데이트 처리
-if map_event and "selection" in map_event and "points" in map_event["selection"]:
-    points = map_event["selection"]["points"]
-    if len(points) > 0:
-        clicked_code = points[0]["location"]
-        clicked_row = df_sigungu[df_sigungu['코드'] == clicked_code]
-        if not clicked_row.empty:
-            st.session_state.selected_sigungu = {
-                "코드": clicked_code,
-                "이름": clicked_row.iloc[0]['풀네임']
-            }
-
-st.success(f"🎯 현재 선택된 여행 목적지: **{st.session_state.selected_sigungu['이름']}**")
+st.title("🗺️ 대한민국 시군구별 고령화율 단계구분도")
+st.markdown(f"**기준 연도:** {latest_year}년 | **데이터 출처:** 행정안전부 읍·면·동 주민등록 인구 통계")
 st.divider()
 
 # -----------------------------------------------------------------------------
-# 5. 세부 세부 일정 플래너 (일자별 세부 동선 작성)
+# 4. Plotly를 활용한 시군구 단계구분도 (Choropleth Map) 생성
 # -----------------------------------------------------------------------------
-st.subheader("2️⃣ 일자별 세부 동선 & 일정 작성하기")
+# 구간별 색상 팔레트 (옅은 파란색 -> 진한 빨간색/자주색 5단계)
+color_map = {
+    '19% 미만': '#edf8fb',
+    '19% 이상 ~ 23% 미만': '#b2e2e2',
+    '23% 이상 ~ 28% 미만': '#66c2a4',
+    '28% 이상 ~ 38% 미만': '#2ca25f',
+    '38% 이상': '#006d2c'
+}
 
-# 일정 등록 폼 생성
-with st.expander("➕ 새 일정 추가하기", expanded=True):
-    col_day, col_time, col_place, col_cost = st.columns([1, 1, 2, 1])
-    
-    with col_day:
-        day_option = st.selectbox("일차", [f"{i+1}일차" for i in range(total_days)])
-    with col_time:
-        visit_time = st.time_input("방문 시간", value=datetime.strptime("10:00", "%H:%M").time())
-    with col_place:
-        place_name = st.text_input("장소 / 활동 명칭", placeholder="예: 안목해변 카페거리, 경포호 자전거 타기")
-    with col_cost:
-        item_cost = st.number_input("예상 비용 (원)", min_value=0, value=10000, step=1000)
-        
-    memo = st.text_input("메모 / 팁", placeholder="예: 창가 자리 예약 필수, 주차장 무료")
-    
-    add_btn = st.button("📌 일정에 추가하기")
-    
-    if add_btn:
-        if place_name.strip() == "":
-            st.warning("장소 이름을 입력해주세요!")
-        else:
-            st.session_state.itinerary.append({
-                "일차": day_option,
-                "시간": visit_time.strftime("%H:%M"),
-                "장소": place_name,
-                "예상비용": item_cost,
-                "메모": memo,
-                "목적지": st.session_state.selected_sigungu['이름']
-            })
-            st.toast("일정이 성공적으로 추가되었습니다!", icon="✅")
+# 지도 그래프 생성
+fig = px.choropleth_mapbox(
+    df_sigungu,
+    geojson=geojson_data,
+    locations='시군구코드',             # 데이터의 매칭 키
+    featureidkey='properties.코드',      # GeoJSON의 매칭 키 (5자리 코드)
+    color='고령화율구간',                # 색상 기준 열 (5단계 범주)
+    color_discrete_map=color_map,      # 단계별 지정 색상
+    category_orders={'고령화율구간': ['19% 미만', '19% 이상 ~ 23% 미만', '23% 이상 ~ 28% 미만', '28% 이상 ~ 38% 미만', '38% 이상']},
+    center={"lat": 35.8, "lon": 127.8}, # 대한민국 중심 좌표
+    zoom=6.2,                           # 초기 확대 배율
+    mapbox_style="white-bg",            # 배경 지도 타일 없이 경계선만 표시
+    hover_name='시군구',                 # 마우스 오버 시 굵게 표시할 이름
+    hover_data={
+        '시군구코드': False,              # 코드 숨김
+        '시도': True,                   # 시도 표시
+        '고령화율': ':.1f',              # 소수점 첫째 자리까지 표시
+        '고령화율구간': False            # 구간 텍스트 숨김
+    },
+    labels={
+        '시도': '시도',
+        '고령화율': '65세 이상 비율(%)',
+        '고령화율구간': '고령화율 구간'
+    }
+)
+
+# 지도 레이아웃 세부 조정 (배경선 및 여백 제거)
+fig.update_layout(
+    margin={"r": 0, "t": 10, "l": 0, "b": 10},
+    legend_title_text='<b>고령화율 구간</b>',
+    legend=dict(
+        yanchor="top",
+        y=0.98,
+        xanchor="left",
+        x=0.01,
+        bgcolor="rgba(255, 255, 255, 0.8)"
+    )
+)
+
+# 지도 위에 경계선 스타일링 (얇은 회색선)
+fig.update_traces(
+    marker_line_width=0.5,
+    marker_line_color="#888888"
+)
+
+# 스트림릿 화면에 지도 출력
+st.plotly_chart(fig, use_container_width=True)
+
+st.divider()
 
 # -----------------------------------------------------------------------------
-# 6. 작성된 여행 계획표 종합 및 예산 계산기
+# 5. 중·고등학생 비율 상위 10개 및 하위 10개 지역 표 나란히 배치
 # -----------------------------------------------------------------------------
-st.subheader("3️⃣ 내 여행 계획표 한눈에 보기")
+st.subheader("🏫 중·고등학생 인구 비율 상위 / 하위 10개 시군구")
+st.caption("전체 인구 대비 중학생 및 고등학생(13세~18세) 인구 비율 기준입니다.")
 
-if len(st.session_state.itinerary) == 0:
-    st.info("아직 추가된 세부 일정이 없습니다. 위에서 장소를 입력하고 '일정에 추가하기'를 눌러보세요!")
-else:
-    df_plan = pd.DataFrame(st.session_state.itinerary)
-    
-    # 일차 및 시간 순으로 정렬
-    df_plan = df_plan.sort_values(by=["일차", "시간"]).reset_index(drop=True)
-    
-    # 예산 현황 요약
-    total_spent = df_plan["예상비용"].sum()
-    remain_budget = budget - total_spent
-    
-    metric_col1, metric_col2, metric_col3 = st.columns(3)
-    metric_col1.metric("목표 예산", f"{budget:,} 원")
-    metric_col2.metric("총 예정 지출", f"{total_spent:,} 원")
-    metric_col3.metric("남은 예산", f"{remain_budget:,} 원", delta_color="normal")
-    
-    # 일자별 탭으로 나누어 보여주기
-    day_tabs = st.tabs([f"{i+1}일차" for i in range(total_days)])
-    
-    for idx, tab_name in enumerate(day_tabs):
-        current_day_str = f"{idx+1}일차"
-        with tab_name:
-            day_data = df_plan[df_plan["일차"] == current_day_str]
-            if day_data.empty:
-                st.write("등록된 일정이 없습니다.")
-            else:
-                for index, row in day_data.iterrows():
-                    st.markdown(f"**⏰ {row['시간']} | {row['장소']}** (`{row['목적지']}`)")
-                    st.write(f"- 예상 비용: `{row['예상비용']:,}원` | 메모: {row['메모']}")
-                    st.markdown("---")
-    
-    # 전체 표 형식으로 보기
-    st.markdown("#### 📋 전체 일정표")
-    st.dataframe(df_plan, use_container_width=True)
-    
-    # 관리 기능 (삭제 및 다운로드)
-    col_dl, col_del = st.columns([1, 1])
-    with col_dl:
-        # CSV 다운로드 버튼
-        csv_data = df_plan.to_csv(index=False).encode('utf-8-sig')
-        st.download_button(
-            label="📥 여행 계획표 다운로드 (CSV)",
-            data=csv_data,
-            file_name=f"{trip_title}_여행계획.csv",
-            mime="text/csv"
-        )
-    with col_del:
-        if st.button("🗑️ 전체 일정 초기화"):
-            st.session_state.itinerary = []
-            st.rerun()
+# 데이터 정렬
+df_sorted = df_sigungu.sort_values(by='중고등비율', ascending=False)
+
+# 상위 10개 지역
+top_10 = df_sorted.head(10)[['시도', '시군구', '총인구', '중고등인구', '중고등비율']].copy()
+top_10.reset_index(drop=True, inplace=True)
+top_10.index = top_10.index + 1  # 순위를 1부터 시작
+top_10.columns = ['시도', '시군구', '총인구(명)', '중·고등 인구(명)', '중·고등 비율(%)']
+
+# 하위 10개 지역 (비율 낮은 순)
+bottom_10 = df_sorted.tail(10).iloc[::-1][['시도', '시군구', '총인구', '중고등인구', '중고등비율']].copy()
+bottom_10.reset_index(drop=True, inplace=True)
+bottom_10.index = bottom_10.index + 1  # 순위를 1부터 시작
+bottom_10.columns = ['시도', '시군구', '총인구(명)', '중·고등 인구(명)', '중·고등 비율(%)']
+
+# 2개 칼럼 레이아웃으로 표 나란히 표시
+col1, col2 = st.columns(2)
+
+with col1:
+    st.markdown("### 🔝 중·고등학생 비율 **높은** 지역 TOP 10")
+    st.dataframe(
+        top_10.style.format({
+            '총인구(명)': '{:,}',
+            '중·고등 인구(명)': '{:,}',
+            '중·고등 비율(%)': '{:.2f}%'
+        }),
+        use_container_width=True
+    )
+
+with col2:
+    st.markdown("### 🔻 중·고등학생 비율 **낮은** 지역 TOP 10")
+    st.dataframe(
+        bottom_10.style.format({
+            '총인구(명)': '{:,}',
+            '중·고등 인구(명)': '{:,}',
+            '중·고등 비율(%)': '{:.2f}%'
+        }),
+        use_container_width=True
+    )
